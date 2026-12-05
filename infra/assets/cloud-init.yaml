@@ -1,0 +1,96 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+packages:
+  - ca-certificates
+  - curl
+
+write_files:
+  - path: /etc/egress-proxy/egress-proxy.env
+    owner: root:root
+    permissions: '0644'
+    content: |
+      SMOKESCREEN_ID_MODE=basic-jwt
+      JWKS_URL=__JWKS_URL__
+      EXPECT_ISS=__EXPECT_ISS__
+      EXPECT_AUD=__EXPECT_AUD__
+      AZURE_CLIENT_ID=__AZURE_CLIENT_ID__
+      ALLOWLIST_BLOB_URL=__ALLOWLIST_BLOB_URL__
+      POLL_SECONDS=__POLL_SECONDS__
+
+  - path: /etc/egress-proxy/config-managed.yaml
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ip: 0.0.0.0
+      port: 4750
+      acl_file: /render/acl.yaml
+      allow_missing_role: false
+      deny_ranges:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16
+        - 127.0.0.0/8
+
+  # The proxy logs to stdout -> journald; rsyslog reads the journal via imjournal and
+  # ships it to Log Analytics through AMA. Azure Linux 3 ALSO leaves journald forwarding
+  # to the syslog socket, which imuxsock then reads too — so every proxy line reaches
+  # rsyslog twice and lands in EgressProxy_CL 2x (doubling ingestion + cost). Disable the
+  # forward and let imjournal be the single reader, so each line is shipped exactly once.
+  - path: /etc/systemd/journald.conf.d/10-no-syslog-forward.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Journal]
+      ForwardToSyslog=no
+
+  - path: /etc/systemd/system/egress-proxy.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Egress proxy (managed allowlist mode)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=egress-proxy
+      Group=egress-proxy
+      EnvironmentFile=/etc/egress-proxy/egress-proxy.env
+      ExecStart=/usr/local/bin/egress-proxy --config-file /etc/egress-proxy/config-managed.yaml
+      Restart=always
+      RestartSec=2
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      ReadWritePaths=/render
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - mkdir -p /etc/egress-proxy /render
+  # journald is already running with the image default (ForwardToSyslog on) by the time
+  # cloud-init writes the drop-in above, so restart it now — before the proxy starts — to
+  # apply ForwardToSyslog=no on first boot. Without this the setting only takes effect at
+  # the next reboot and every proxy line is duplicated in EgressProxy_CL until then.
+  # Restart rsyslog afterwards so imjournal reconnects cleanly to the fresh journald.
+  - systemctl restart systemd-journald
+  - systemctl try-restart rsyslog || true
+  - id -u egress-proxy >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin egress-proxy
+  - chown -R egress-proxy:egress-proxy /render
+  # Azure Linux ships an active iptables service with a default INPUT DROP policy that
+  # only allows SSH — so the proxy port (and the load-balancer health probe) is dropped
+  # even though smokescreen listens on 0.0.0.0:4750. Open 4750 and persist it to the file
+  # the iptables.service restores from on boot (/etc/systemd/scripts/ip4save). Best-effort
+  # + idempotent so it's a no-op on images without this firewall (e.g. Ubuntu).
+  - iptables -C INPUT -p tcp --dport 4750 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 4750 -j ACCEPT
+  - sh -c 'command -v iptables-save >/dev/null && [ -d /etc/systemd/scripts ] && iptables-save > /etc/systemd/scripts/ip4save || true'
+  - curl -fsSL "__PROXY_BINARY_URL__" -o /usr/local/bin/egress-proxy
+  - echo "__PROXY_BINARY_SHA256__  /usr/local/bin/egress-proxy" | sha256sum -c -
+  - chmod 0755 /usr/local/bin/egress-proxy
+  - systemctl daemon-reload
+  - systemctl enable --now egress-proxy.service
